@@ -1,7 +1,8 @@
+import ast
 import logging
 import os
 import re
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .attraction import get_attraction
 from .client import OpenAICompatibleClient
@@ -54,15 +55,78 @@ def summarize_prompt_history(history: List[str]) -> str:
     )
 
 
-def summarize_action(action: str) -> str:
+def parse_action_call(
+    action: str,
+    *,
+    quiet: bool = False,
+) -> Tuple[Optional[str], List[str], dict[str, str]]:
     action = action.strip()
-    tool_match = re.match(r"(\w+)", action)
-    tool_name = tool_match.group(1) if tool_match else "未知"
-    args = ", ".join(f'{k}="{v}"' for k, v in re.findall(r'(\w+)="([^"]*)"', action))
+    if not action:
+        return None, [], {}
+    try:
+        expression = ast.parse(action, mode="eval")
+    except SyntaxError as exc:
+        if not quiet:
+            logger.error("解析错误: 无法解析 Action 表达式: %s", exc)
+        return None, [], {}
+    call = expression.body
+    if not isinstance(call, ast.Call):
+        if not quiet:
+            logger.error("解析错误: Action 不是有效的函数调用。")
+        return None, [], {}
+    if not isinstance(call.func, ast.Name):
+        if not quiet:
+            logger.error(
+                "解析错误: 暂不支持的 Action 函数类型: %s",
+                ast.dump(call.func),
+            )
+        return None, [], {}
+    tool_name = call.func.id
+
+    def value_to_str(node: ast.AST) -> str:
+        if isinstance(node, ast.Constant):
+            return str(node.value)
+        if hasattr(ast, "unparse"):
+            try:
+                return ast.unparse(node)
+            except Exception:
+                pass
+        return repr(node)
+
+    positional_args = [value_to_str(arg) for arg in call.args]
+    keyword_args: dict[str, str] = {}
+    for keyword in call.keywords:
+        key = keyword.arg or f"kwarg_{len(keyword_args)}"
+        keyword_args[key] = value_to_str(keyword.value)
+    return tool_name, positional_args, keyword_args
+
+
+def summarize_action(action: str) -> str:
+    tool_name, positional_args, keyword_args = parse_action_call(
+        action,
+        quiet=True,
+    )
+    if not tool_name:
+        preview = action.strip().replace("\n", " ")[:120] or "无"
+        return f"无法解析行动，内容预览: {preview}"
     if tool_name == "finish":
-        preview = action[:120]
+        preview = keyword_args.get("answer") or (
+            positional_args[0] if positional_args else ""
+        )
+        preview = preview.replace("\n", " ")
+        if len(preview) > 120:
+            preview = f"{preview[:120]}..."
         return f"即将执行 finish，内容预览: {preview}"
-    return f"计划调用: {tool_name}，参数: {args or '无'}"
+    segments: List[str] = []
+    if positional_args:
+        segments.append("位置参数: " + ", ".join(positional_args))
+    if keyword_args:
+        formatted_kwargs = ", ".join(
+            f'{key}="{value}"' for key, value in keyword_args.items()
+        )
+        segments.append(f"关键字参数: {formatted_kwargs}")
+    summary = "；".join(segments) if segments else "无"
+    return f"计划调用: {tool_name}，参数: {summary}"
 
 
 def summarize_observation_content(observation: str, limit: int = 160) -> str:
@@ -145,31 +209,30 @@ for i in range(MAX_ITERATIONS):  # 设置最大循环次数
     logger.debug("解析得到的 Action: %s", action_str)
     log_section("解析动机", summarize_action(action_str))
 
-    if action_str.startswith("finish"):
-        answer_match = re.search(r'finish\(answer="(.*)"\)', action_str)
-        if not answer_match:
-            logger.error("解析错误: 无法解析 finish 的 answer。")
-            final_answer = ""
-        else:
-            final_answer = answer_match.group(1)
+    tool_name, positional_args, kwargs = parse_action_call(action_str)
+    if not tool_name:
+        logger.error("解析错误: 未能解析行动。")
+        break
+
+    if tool_name == "finish":
+        final_answer = kwargs.get("answer") or (
+            positional_args[0] if positional_args else ""
+        )
         log_section("最终答案", final_answer)
         logger.info("任务完成，最终答案: %s", final_answer)
         break
 
-    tool_match = re.search(r"(\w+)\(", action_str)
-    tool_name = tool_match.group(1) if tool_match else None
-    args_match = re.search(r"\((.*)\)", action_str)
-    if not args_match:
-        logger.error("解析错误: 未能解析行动参数。")
-        break
-    args_str = args_match.group(1)
-    kwargs = dict(re.findall(r'(\w+)="([^"]*)"', args_str))
-    logger.info("准备执行工具 %s，参数: %s", tool_name, kwargs)
+    logger.info(
+        "准备执行工具 %s，位置参数: %s，关键字参数: %s",
+        tool_name,
+        positional_args or "无",
+        kwargs or "无",
+    )
 
     if tool_name in available_tools:
         logger.info("调用工具 %s", tool_name)
         try:
-            observation = available_tools[tool_name](**kwargs)
+            observation = available_tools[tool_name](*positional_args, **kwargs)
             logger.debug("工具 %s 执行完毕", tool_name)
         except Exception as exc:
             logger.exception("工具 %s 执行过程中出现异常", tool_name)
