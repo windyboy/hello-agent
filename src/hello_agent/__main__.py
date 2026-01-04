@@ -1,255 +1,227 @@
-import ast
-import logging
 import os
 import re
-from typing import List, Optional, Tuple
 
 from .attraction import get_attraction
 from .client import OpenAICompatibleClient
 from .weather import get_weather
 
-# --- 1. 配置LLM客户端 ---
-# 请根据您使用的服务，将这里替换成对应的凭证和地址
-API_KEY = os.getenv("YOUR_API_KEY")
-BASE_URL = os.getenv("BASE_URL")
-MODEL_ID = os.getenv("MODEL_ID")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
-# os.environ['TAVILY_API_KEY'] = "YOUR_TAVILY_API_KEY"
+# --- 1. 配置 ---
+API_KEY = os.environ.get("API_KEY")
+BASE_URL = os.environ.get("BASE_URL")
+MODEL_ID = os.environ.get("MODEL_ID")
+
 if not API_KEY or not BASE_URL or not MODEL_ID:
-    raise ValueError(
-        "请设置环境变量 YOUR_API_KEY, BASE_URL 和 MODEL_ID 以配置LLM客户端。"
+    raise ValueError("请设置环境变量: API_KEY, BASE_URL, MODEL_ID")
+
+if not os.environ.get("TAVILY_API_KEY"):
+    print("⚠️  未配置 TAVILY_API_KEY，景点推荐功能将无法使用\n")
+
+
+def print_step(step_num: int, title: str, content: str = ""):
+    """打印格式化的步骤信息"""
+    print(f"\n{'=' * 60}")
+    print(f"📍 步骤 {step_num}: {title}")
+    print("=" * 60)
+    if content:
+        print(content)
+
+
+def parse_action(action_str: str) -> tuple[str | None, dict[str, str]]:
+    """简单解析 Action 字符串，提取函数名和参数"""
+    cleaned = action_str.strip()
+
+    # 去除常见的 Markdown 强调或行内代码包裹
+    cleaned = re.sub(r"^(?:\*\*|__)+", "", cleaned)
+    cleaned = re.sub(r"(?:\*\*|__)+$", "", cleaned)
+    cleaned = cleaned.strip("`*_ ")
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        cleaned = cleaned[3:-3].strip()
+    elif cleaned.startswith("``") and cleaned.endswith("``"):
+        cleaned = cleaned[2:-2].strip()
+    elif cleaned.startswith("`") and cleaned.endswith("`"):
+        cleaned = cleaned[1:-1].strip()
+
+    if cleaned.endswith(")") and ")" in cleaned:
+        cleaned = cleaned[: cleaned.rfind(")") + 1]
+
+    call_match = re.search(r"\w+\(.*?\)", cleaned)
+    if call_match:
+        cleaned = call_match.group(0)
+
+    # 匹配 function_name(arg="value") 或 function_name(arg='value')
+    match = re.match(r"(\w+)\((.*)\)\s*$", cleaned)
+    if not match:
+        return None, {}
+
+    func_name = match.group(1)
+    args_str = match.group(2)
+
+    # 解析参数
+    kwargs = {}
+    if args_str:
+        # 匹配 key="value" 或 key='value'
+        for arg_match in re.finditer(r'(\w+)\s*=\s*(["\'])(.*?)\2', args_str):
+            kwargs[arg_match.group(1)] = arg_match.group(3)
+
+    return func_name, kwargs
+
+
+def extract_action_payload(response: str) -> tuple[str | None, bool]:
+    """提取 Action 后的调用内容，兼容换行与代码块"""
+    action_match = re.search(
+        r"^\s*\*{0,2}Action\*{0,2}\s*:\s*(.*)$", response, re.MULTILINE
     )
+    if not action_match:
+        return None, False
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-)
-logger = logging.getLogger(__name__)
+    first_line = action_match.group(1).strip()
+    if first_line:
+        marker_match = re.search(r"\b(?:Thought|Action|Observation|Final):", first_line)
+        if marker_match:
+            first_line = first_line[: marker_match.start()].strip()
+        return first_line, True
 
-if not TAVILY_API_KEY:
-    logger.warning("未配置 TAVILY_API_KEY，get_attraction 工具可能无法使用。")
+    lines = response[action_match.end() :].splitlines()
+    collected: list[str] = []
+    line_iter = iter(lines)
+    for line in line_iter:
+        stripped = line.strip()
+        if not stripped:
+            if collected:
+                break
+            continue
+        if re.match(r"^(Thought|Observation|Final):", stripped):
+            break
+        marker_match = re.search(r"\b(?:Thought|Action|Observation|Final):", stripped)
+        if marker_match:
+            stripped = stripped[: marker_match.start()].strip()
+            if stripped:
+                collected.append(stripped)
+            break
+        collected.append(stripped)
+        if stripped.startswith("```"):
+            for fence_line in line_iter:
+                collected.append(fence_line.strip())
+                if fence_line.strip().startswith("```"):
+                    break
+            break
+        if stripped.endswith(")"):
+            break
 
-
-def log_section(
-    title: str,
-    content: Optional[str] = None,
-    level: int = logging.INFO,
-) -> None:
-    border = "=" * 20
-    logger.log(level, "%s %s %s", border, title, border)
-    if content is not None:
-        for line in content.splitlines() or [""]:
-            logger.log(level, "    %s", line)
-
-
-def summarize_prompt_history(history: List[str]) -> str:
-    total_segments = len(history)
-    total_chars = sum(len(item) for item in history)
-    last_entry = history[-1] if history else ""
-    preview = last_entry.replace("\n", " ")[:80]
-    if len(last_entry) > 80:
-        preview += "..."
-    return (
-        f"历史段落: {total_segments}，累计字符: {total_chars}，"
-        f"最新条目: {preview or '无'}"
-    )
-
-
-def parse_action_call(
-    action: str,
-    *,
-    quiet: bool = False,
-) -> Tuple[Optional[str], List[str], dict[str, str]]:
-    action = action.strip()
-    if not action:
-        return None, [], {}
-    try:
-        expression = ast.parse(action, mode="eval")
-    except SyntaxError as exc:
-        if not quiet:
-            logger.error("解析错误: 无法解析 Action 表达式: %s", exc)
-        return None, [], {}
-    call = expression.body
-    if not isinstance(call, ast.Call):
-        if not quiet:
-            logger.error("解析错误: Action 不是有效的函数调用。")
-        return None, [], {}
-    if not isinstance(call.func, ast.Name):
-        if not quiet:
-            logger.error(
-                "解析错误: 暂不支持的 Action 函数类型: %s",
-                ast.dump(call.func),
-            )
-        return None, [], {}
-    tool_name = call.func.id
-
-    def value_to_str(node: ast.AST) -> str:
-        if isinstance(node, ast.Constant):
-            return str(node.value)
-        if hasattr(ast, "unparse"):
-            try:
-                return ast.unparse(node)
-            except Exception:
-                pass
-        return repr(node)
-
-    positional_args = [value_to_str(arg) for arg in call.args]
-    keyword_args: dict[str, str] = {}
-    for keyword in call.keywords:
-        key = keyword.arg or f"kwarg_{len(keyword_args)}"
-        keyword_args[key] = value_to_str(keyword.value)
-    return tool_name, positional_args, keyword_args
+    payload = "\n".join(collected).strip() if collected else None
+    return payload, True
 
 
-def summarize_action(action: str) -> str:
-    tool_name, positional_args, keyword_args = parse_action_call(
-        action,
-        quiet=True,
-    )
-    if not tool_name:
-        preview = action.strip().replace("\n", " ")[:120] or "无"
-        return f"无法解析行动，内容预览: {preview}"
-    if tool_name == "finish":
-        preview = keyword_args.get("answer") or (
-            positional_args[0] if positional_args else ""
-        )
-        preview = preview.replace("\n", " ")
-        if len(preview) > 120:
-            preview = f"{preview[:120]}..."
-        return f"即将执行 finish，内容预览: {preview}"
-    segments: List[str] = []
-    if positional_args:
-        segments.append("位置参数: " + ", ".join(positional_args))
-    if keyword_args:
-        formatted_kwargs = ", ".join(
-            f'{key}="{value}"' for key, value in keyword_args.items()
-        )
-        segments.append(f"关键字参数: {formatted_kwargs}")
-    summary = "；".join(segments) if segments else "无"
-    return f"计划调用: {tool_name}，参数: {summary}"
+def parse_action_from_response(
+    response: str,
+) -> tuple[str | None, dict[str, str], bool]:
+    """从模型输出中解析 Action 或 fallback 的 finish 调用"""
+    action_payload, has_action = extract_action_payload(response)
+    if action_payload:
+        func_name, kwargs = parse_action(action_payload)
+        return func_name, kwargs, True
+
+    finish_match = re.search(r"\bfinish\s*\((.*)\)", response, re.DOTALL)
+    if finish_match:
+        func_name, kwargs = parse_action(f"finish({finish_match.group(1).strip()})")
+        return func_name, kwargs, False
+
+    if has_action:
+        return None, {}, True
+    return None, {}, False
 
 
-def summarize_observation_content(observation: str, limit: int = 160) -> str:
-    single_line = " ".join(observation.split())
-    if len(single_line) > limit:
-        return f"{single_line[:limit]}..."
-    return single_line
+def extract_final_answer(response: str) -> str:
+    """在缺少 Action 时，从输出中提取可读答案"""
+    cleaned = response.strip()
+    cleaned = re.sub(r"^\s*Thought:\s*", "", cleaned)
+    cleaned = cleaned.strip()
+    return cleaned
 
 
-AGENT_SYSTEM_PROMPT = """
-你是一个智能旅行助手。你的任务是分析用户的请求，并使用可用工具一步步地解决问题。
+# --- 2. 系统提示词 ---
+SYSTEM_PROMPT = """你是一个智能旅行助手。你的任务是使用可用工具一步步解决问题。
 
-# 可用工具:
-- `get_weather(city: str)`: 查询指定城市的实时天气。
-- `get_attraction(city: str, weather: str)`: 根据城市和天气搜索推荐的旅游景点。
+可用工具:
+- get_weather(city="城市名"): 查询城市的实时天气
+- get_attraction(city="城市名", weather="天气描述"): 根据城市和天气推荐旅游景点
 
-# 行动格式:
-你的回答必须严格遵循以下格式。首先是你的思考过程，然后是你要执行的具体行动，每次回复只输出一对Thought-Action：
-Thought: [这里是你的思考过程和下一步计划]
-Action: [这里是你要调用的工具，格式为 function_name(arg_name="arg_value")]
+回答格式（每次只输出一对）:
+Thought: [你的思考过程]
+Action: [工具调用，如 get_weather(city="北京")]
 
-# 任务完成:
-当你收集到足够的信息，能够回答用户的最终问题时，你必须在`Action:`字段后使用 `finish(answer="...")` 来输出最终答案。
-
-请开始吧！
+完成任务时使用: finish(answer="最终答案")
 """
 
+# --- 3. 初始化 ---
 llm = OpenAICompatibleClient(model=MODEL_ID, api_key=API_KEY, base_url=BASE_URL)
 
-# 将所有工具函数放入一个字典，方便后续调用
-available_tools = {
+tools = {
     "get_weather": get_weather,
     "get_attraction": get_attraction,
 }
 
 MAX_ITERATIONS = 5
+user_query = "请帮我查询今天北京的天气，然后根据天气推荐一个合适的旅游景点。"
+history = [f"用户请求: {user_query}"]
 
-# --- 2. 初始化 ---
-user_prompt = "你好，请帮我查询一下今天北京的天气，然后根据天气推荐一个合适的旅游景点。"
-prompt_history = [f"用户请求: {user_prompt}"]
+print_step(0, "用户输入", user_query)
 
-log_section("用户输入", user_prompt)
-log_section("对话开始")
+# --- 4. 主循环 (ReAct) ---
+for iteration in range(1, MAX_ITERATIONS + 1):
+    print_step(iteration, f"ReAct 循环 {iteration}/{MAX_ITERATIONS}")
 
-# --- 3. 运行主循环 ---
-for i in range(MAX_ITERATIONS):  # 设置最大循环次数
-    log_section(f"循环 {i + 1}")
-    log_section(
-        "循环背景",
-        summarize_prompt_history(prompt_history),
-        level=logging.DEBUG,
-    )
+    # 4.1 调用 LLM
+    prompt = "\n".join(history)
+    print("🤖 正在调用大模型...")
+    response = llm.generate(prompt, system_prompt=SYSTEM_PROMPT)
 
-    # 3.1. 构建Prompt
-    full_prompt = "\n".join(prompt_history)
-    log_section("拼接提示词", full_prompt, level=logging.DEBUG)
+    # 保留模型原始输出，避免截断 Thought-Action，方便完整解析
 
-    # 3.2. 调用LLM进行思考
-    llm_output = llm.generate(full_prompt, system_prompt=AGENT_SYSTEM_PROMPT)
-    # 模型可能会输出多余的Thought-Action，需要截断
-    match = re.search(
-        r"(Thought:.*?Action:.*?)(?=\n\s*(?:Thought:|Action:|Observation:)|\Z)",
-        llm_output,
-        re.DOTALL,
-    )
-    if match:
-        truncated = match.group(1).strip()
-        if truncated != llm_output.strip():
-            llm_output = truncated
-            logger.debug("已截断多余的 Thought-Action 对")
-    log_section("模型输出", llm_output)
-    prompt_history.append(llm_output)
-
-    # 3.3. 解析并执行行动
-    action_match = re.search(r"Action: (.*)", llm_output, re.DOTALL)
-    if not action_match:
-        logger.error("解析错误: 模型输出中未找到 Action。")
-        break
-    action_str = action_match.group(1).strip()
-    logger.debug("解析得到的 Action: %s", action_str)
-    log_section("解析动机", summarize_action(action_str))
-
-    tool_name, positional_args, kwargs = parse_action_call(action_str)
-    if not tool_name:
-        logger.error("解析错误: 未能解析行动。")
+    print(f"\n💭 模型输出:\n{response}\n")
+    history.append(response)
+    if response.strip().startswith("错误:"):
+        print_step(iteration + 1, "任务失败", response.strip())
         break
 
-    if tool_name == "finish":
-        final_answer = kwargs.get("answer") or (
-            positional_args[0] if positional_args else ""
-        )
-        log_section("最终答案", final_answer)
-        logger.info("任务完成，最终答案: %s", final_answer)
+    # 4.2 解析 Action
+    func_name, kwargs, has_action = parse_action_from_response(response)
+
+    if not func_name:
+        if has_action:
+            print("❌ 错误: 无法解析 Action")
+            break
+        final_answer = extract_final_answer(response)
+        print_step(iteration + 1, "任务完成", f"✅ 最终答案:\n{final_answer}")
         break
 
-    logger.info(
-        "准备执行工具 %s，位置参数: %s，关键字参数: %s",
-        tool_name,
-        positional_args or "无",
-        kwargs or "无",
+    # 4.3 执行 Action
+    if func_name == "finish":
+        answer = kwargs.get("answer", "")
+        print_step(iteration + 1, "任务完成", f"✅ 最终答案:\n{answer}")
+        break
+
+    print(
+        f"🔧 执行工具: {func_name}({', '.join(f'{k}={v}' for k, v in kwargs.items())})"
     )
 
-    if tool_name in available_tools:
-        logger.info("调用工具 %s", tool_name)
+    if func_name in tools:
         try:
-            observation = available_tools[tool_name](*positional_args, **kwargs)
-            logger.debug("工具 %s 执行完毕", tool_name)
-        except Exception as exc:
-            logger.exception("工具 %s 执行过程中出现异常", tool_name)
-            observation = f"工具 {tool_name} 执行失败: {exc}"
+            result = tools[func_name](**kwargs)
+            observation = f"Observation: {result}"
+            print(f"\n📊 观察结果:\n{result}\n")
+        except Exception as e:
+            observation = f"Observation: 工具执行失败 - {e}"
+            print(f"\n❌ 工具执行失败: {e}\n")
+            break
     else:
-        logger.error("错误: 未定义的工具 '%s'", tool_name)
-        observation = f"错误:未定义的工具 '{tool_name}'"
+        observation = f"Observation: 错误 - 未知工具 '{func_name}'"
+        print(f"\n❌ 未知工具: {func_name}\n")
 
-    # 3.4. 记录观察结果
-    observation_str = f"Observation: {observation}"
-    logger.info("%s", observation_str)
-    formatted_observation = (
-        observation if isinstance(observation, str) else str(observation)
-    )
-    observation_summary = summarize_observation_content(formatted_observation)
-    log_section("循环完成", observation_summary)
-    prompt_history.append(observation_str)
+    history.append(observation)
 
 else:
-    logger.info("达到最大循环次数 %s，流程结束。", MAX_ITERATIONS)
+    print(f"\n⚠️  达到最大循环次数 {MAX_ITERATIONS}，流程结束")
